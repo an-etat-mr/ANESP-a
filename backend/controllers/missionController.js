@@ -31,7 +31,7 @@ const missionController = {
 
       // Utiliser le nouveau service unifié
       const result = await SimpleUnifiedMissionService.createMission(missionData, userId, institutionId);
-      
+
       // Envoyer notification au Directeur Technique
       await NotificationService.createNotification(
         result.technical_validator_id,
@@ -64,7 +64,7 @@ const missionController = {
       // Utiliser le service unifié pour récupérer les missions
       const SimpleUnifiedMissionService = require('../services/simpleUnifiedMissionService');
       const missions = await SimpleUnifiedMissionService.getMissionsByUser(userId, userRole, institutionId, institutionRoleId);
-      
+
       console.log(`✅ ${missions.length} mission(s) récupérée(s) depuis missions_unified`);
       res.json(missions);
     } catch (error) {
@@ -84,7 +84,7 @@ const missionController = {
       // Utiliser le service unifié pour récupérer la mission
       const SimpleUnifiedMissionService = require('../services/simpleUnifiedMissionService');
       const mission = await SimpleUnifiedMissionService.getMissionById(id);
-      
+
       if (!mission) {
         console.log(`❌ Mission ${id} non trouvée dans missions_unified`);
         return res.status(404).json({ error: 'Mission not found' });
@@ -137,7 +137,24 @@ const missionController = {
     try {
       console.log('🚗 Attribution logistique avec système unifié...');
       const { id } = req.params;
-      const { vehicle_id, driver_id, vehicle_plate, vehicle_model, vehicle_brand, driver_name, driver_phone, driver_license } = req.body;
+      const {
+        vehicle_id,
+        driver_id,
+        vehicle_plate,
+        vehicle_model,
+        vehicle_brand,
+        driver_name,
+        driver_phone,
+        driver_license,
+        flight_ticket_pdf,
+        airline_name,
+        flight_number,
+        ticket_reference,
+        travel_agency,
+        accommodation_details,
+        local_transport_details,
+        logistics_notes
+      } = req.body;
       const userId = req.user.id;
 
       // Logs détaillés de la charge utile reçue
@@ -150,10 +167,28 @@ const missionController = {
       console.log(`     - driver_name: ${driver_name}`);
       console.log(`     - driver_phone: ${driver_phone}`);
       console.log(`     - driver_license: ${driver_license}`);
-      
+      console.log(`     - flight_number: ${flight_number}`);
+      console.log(`     - airline_name: ${airline_name}`);
+      console.log(`     - ticket_reference: ${ticket_reference}`);
+
       // Utiliser le service unifié pour l'attribution logistique
-      const result = await SimpleUnifiedMissionService.assignLogistics(id, userId, vehicle_id, driver_id, {
-        vehicle_plate, vehicle_model, vehicle_brand, driver_name, driver_phone, driver_license
+      const result = await SimpleUnifiedMissionService.assignLogistics(id, userId, {
+        vehicle_id,
+        driver_id,
+        vehicle_plate,
+        vehicle_model,
+        vehicle_brand,
+        driver_name,
+        driver_phone,
+        driver_license,
+        flight_ticket_pdf,
+        airline_name,
+        flight_number,
+        ticket_reference,
+        travel_agency,
+        accommodation_details,
+        local_transport_details,
+        logistics_notes
       });
 
       // Log de la mission mise à jour (statut / étape)
@@ -180,6 +215,40 @@ const missionController = {
       res.json(result);
     } catch (error) {
       console.error('Assign logistics error:', error);
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  },
+
+  uploadTicket: async (req, res) => {
+    try {
+      const { id } = req.params;
+      const userId = req.user.id;
+
+      if (!req.file) {
+        return res.status(400).json({ error: 'Ticket PDF requis' });
+      }
+
+      const mission = await SimpleUnifiedMissionService.getMissionById(id);
+      if (!mission) {
+        return res.status(404).json({ error: 'Mission non trouvée' });
+      }
+
+      if (mission.transport_mode !== 'plane') {
+        return res.status(400).json({ error: 'Le ticket ne peut être téléversé que pour une mission aérienne' });
+      }
+
+      const ticketUrl = `/uploads/${req.file.filename}`;
+      await query(
+        `UPDATE missions_unified SET air_ticket_pdf = ?, documents_uploaded_by = COALESCE(documents_uploaded_by, ?), documents_uploaded_at = COALESCE(documents_uploaded_at, CURRENT_TIMESTAMP) WHERE id = ?`,
+        [ticketUrl, userId, id]
+      );
+
+      res.json({
+        message: 'Billet enregistré',
+        ticket_url: ticketUrl
+      });
+    } catch (error) {
+      console.error('Upload ticket error:', error);
       res.status(500).json({ error: 'Internal server error' });
     }
   },
@@ -222,47 +291,37 @@ const missionController = {
       const { action, rejection_reason } = req.body;
       const userId = req.user.id;
 
-      const result = await MissionService.validateFinal(id, userId, action, rejection_reason);
-      
+      const result = await SimpleUnifiedMissionService.validateFinal(id, userId, action, rejection_reason);
+
       if (action === 'approve') {
-        let pdfUrl = null;
-        
         try {
-          // Générer le PDF de l'ordre de mission
-          const PDFGenerationService = require('../services/pdfGenerationService');
           const participants = await MissionService.getMissionParticipants(id);
-          pdfUrl = await PDFGenerationService.generateMissionOrderPDF(result.mission, participants);
-          
-          // Mettre à jour la mission avec l'URL du PDF
-          await query('UPDATE missions SET stamped_mission_orders_url = ? WHERE id = ?', [pdfUrl, id]);
-          
-          console.log('📄 PDF de l\'ordre de mission généré:', pdfUrl);
-          
-          // Envoyer l'ordre de mission avec PDF en pièce jointe
-          if (result.mission && participants.length > 0) {
-            const EmailNotificationService = require('../services/emailNotificationService');
-            const path = require('path');
-            const pdfPath = path.join(__dirname, '..', 'uploads', 'orders', path.basename(pdfUrl));
-            
-            await EmailNotificationService.sendMissionOrderWithPDF(result.mission, participants, pdfPath);
-            console.log('📧 Ordre de mission envoyé avec PDF aux participants');
-          } else {
-            console.log('⚠️ Impossible d\'envoyer l\'email : mission ou participants manquants');
+          const documents = await DocumentService.generateAllDocuments(id, userId);
+
+          const missionOrder = documents.find((doc) => doc.document_type === 'mission_order');
+          if (missionOrder) {
+            await EmailNotificationService.sendMissionOrderWithPDF(result.mission, participants, missionOrder.file_path);
           }
-          
-        } catch (pdfError) {
-          console.error('Erreur génération PDF:', pdfError);
-          // Continue même si le PDF échoue
+
+          await NotificationService.notifyMissionParticipants(
+            id,
+            'mission_validated',
+            'Mission validée',
+            'Votre mission a été validée, les documents officiels sont disponibles.'
+          );
+
+          res.json({
+            message: 'Mission validée définitivement',
+            mission: result.mission,
+            documents
+          });
+        } catch (docError) {
+          console.error('Erreur lors de la génération des documents:', docError);
+          res.json({
+            message: 'Mission validée, mais la génération des documents a rencontré une erreur',
+            mission: result.mission
+          });
         }
-        
-        // Notifier tous les participants (notification simple en plus)
-        await NotificationService.notifyMissionParticipants(id, 'mission_validated', 'Mission validée', 'Votre mission a été validée et les documents sont disponibles.');
-        
-        res.json({
-          message: 'Mission validée définitivement',
-          mission: result.mission,
-          pdfUrl: pdfUrl
-        });
       } else {
         res.json({
           message: 'Mission rejetée',
@@ -316,7 +375,7 @@ const missionController = {
     try {
       const { participants, departure_date, return_date, transport_mode } = req.body;
       const institutionId = req.user.institution_id;
-      
+
       const costs = await MissionService.calculateMissionCosts(participants, departure_date, return_date, transport_mode, institutionId);
       res.json({ costs });
     } catch (error) {
@@ -330,7 +389,7 @@ const missionController = {
     try {
       const { transport_mode, departure_date, return_date } = req.body;
       const institutionId = req.user.institution_id;
-      
+
       const estimate = await MissionService.calculateFuelEstimate(transport_mode, departure_date, return_date, institutionId);
       res.json({ estimated_fuel: estimate });
     } catch (error) {
@@ -344,113 +403,20 @@ const missionController = {
     try {
       const { id } = req.params;
       const userId = req.user.id;
-      
+
       const result = await WorkflowService.submitMission(id, userId);
-      
-      // Envoyer notification au Directeur Technique
-      const mission = await MissionService.getMissionById(id);
+
+      const mission = await SimpleUnifiedMissionService.getMissionById(id);
       const participants = await MissionService.getMissionParticipants(id);
       const technicalValidator = await MissionService.getTechnicalValidator(req.user.institution_id);
-      
-      if (technicalValidator) {
+
+      if (mission && technicalValidator) {
         await EmailNotificationService.sendMissionCreatedNotification(mission, participants, technicalValidator);
       }
-      
+
       res.json(result);
     } catch (error) {
       console.error('Submit mission error:', error);
-      res.status(500).json({ error: 'Internal server error' });
-    }
-  },
-
-  // Workflow: Validation technique
-  validateTechnical: async (req, res) => {
-    try {
-      console.log('🔧 Validation technique avec système unifié...');
-      const { id } = req.params;
-      const { action, rejection_reason } = req.body;
-      const userId = req.user.id;
-
-      const result = await SimpleUnifiedMissionService.validateTechnical(id, userId, action, rejection_reason);
-
-      if (action === 'approve' && result?.mission && result?.next_validator_id) {
-        await NotificationService.createNotification(
-          result.next_validator_id,
-          id,
-          'mission_technical_validated',
-          'Mission validée techniquement',
-          `La mission "${result.mission.mission_object}" a été validée techniquement et nécessite l'attribution de moyens.`
-        );
-      }
-
-      console.log(`✅ Validation technique ${action === 'approve' ? 'approuvée' : 'rejetée'} dans missions_unified`);
-      res.json({
-        message: action === 'approve' ? 'Mission validée techniquement' : 'Mission rejetée',
-        mission: result?.mission || null
-      });
-    } catch (error) {
-      console.error('Validate technical error:', error);
-      res.status(500).json({ error: 'Internal server error' });
-    }
-  },
-
-  // Workflow: Attribution logistique
-  assignLogistics: async (req, res) => {
-    try {
-      console.log('🚗 Attribution logistique avec système unifié...');
-      const { id } = req.params;
-      const { vehicle_id, driver_id, vehicle_plate, vehicle_model, vehicle_brand, driver_name, driver_phone, driver_license } = req.body;
-      const userId = req.user.id;
-      
-      // Utiliser le service unifié pour l'attribution logistique
-      const result = await SimpleUnifiedMissionService.assignLogistics(id, userId, vehicle_id, driver_id, {
-        vehicle_plate, vehicle_model, vehicle_brand, driver_name, driver_phone, driver_license
-      });
-      
-      // Notification simple au DAF (sans email)
-      if (result?.next_validator_id) {
-        await NotificationService.createNotification(
-          result.next_validator_id,
-          id,
-          'mission_logistics_assigned',
-          'Moyens attribués à la mission',
-          `Les moyens logistiques ont été attribués à la mission et nécessitent la validation financière.`
-        );
-      }
-      
-      console.log('✅ Attribution logistique réussie dans missions_unified');
-      res.json(result);
-    } catch (error) {
-      console.error('Assign logistics error:', error);
-      res.status(500).json({ error: 'Internal server error' });
-    }
-  },
-
-
-  // Workflow: Validation finale
-  validateFinal: async (req, res) => {
-    try {
-      const { id } = req.params;
-      const { action, rejection_reason } = req.body;
-      const userId = req.user.id;
-      
-      // Utiliser le service unifié pour la validation finale
-      const result = await SimpleUnifiedMissionService.validateFinal(id, userId, action, rejection_reason);
-      
-      if (action === 'approve') {
-        // Traitement de la validation finale avec génération PDF et envoi email
-        const mission = await SimpleUnifiedMissionService.getMissionById(id);
-        await processFinalValidation(id, mission);
-      } else {
-        // Envoyer notification de refus
-        const mission = await SimpleUnifiedMissionService.getMissionById(id);
-        const participants = await MissionService.getMissionParticipants(id);
-        await EmailNotificationService.sendRejectionNotification(mission, participants, rejection_reason, req.user.username);
-      }
-      
-      res.json(result);
-    } catch (error) {
-      console.error('Validate final error:', error);
       res.status(500).json({ error: 'Internal server error' });
     }
   },
@@ -461,11 +427,11 @@ const missionController = {
       const userId = req.user.id;
       const userRole = req.user.institution_role_id;
       const institutionId = req.user.institution_id;
-      
+
       // Récupérer le code du rôle
       const roleResult = await query('SELECT role_code FROM institution_roles WHERE id = ?', [userRole]);
       const roleCode = roleResult.rows[0]?.role_code;
-      
+
       const missions = await WorkflowService.getPendingMissionsForRole(userId, roleCode, institutionId);
       res.json(missions);
     } catch (error) {
@@ -479,43 +445,12 @@ const missionController = {
     try {
       const { id } = req.params;
       const status = await WorkflowService.getMissionStatus(id);
-      
       if (!status) {
         return res.status(404).json({ error: 'Mission not found' });
       }
-      
       res.json(status);
     } catch (error) {
       console.error('Get mission status error:', error);
-      res.status(500).json({ error: 'Internal server error' });
-    }
-  },
-
-  // Obtenir les documents d'une mission
-  getDocuments: async (req, res) => {
-    try {
-      const { id } = req.params;
-      const documents = await DocumentService.getMissionDocuments(id);
-      res.json({ documents });
-    } catch (error) {
-      console.error('Get documents error:', error);
-      res.status(500).json({ error: 'Internal server error' });
-    }
-  },
-
-  // Télécharger un document
-  downloadDocument: async (req, res) => {
-    try {
-      const { id, documentId } = req.params;
-      const document = await DocumentService.getDocumentById(documentId);
-      
-      if (!document) {
-        return res.status(404).json({ error: 'Document not found' });
-      }
-
-      res.download(document.file_path, document.document_name);
-    } catch (error) {
-      console.error('Download document error:', error);
       res.status(500).json({ error: 'Internal server error' });
     }
   },
@@ -524,33 +459,17 @@ const missionController = {
   validateDG: async (req, res) => {
     try {
       const { id } = req.params;
-      const { validated_by, validation_type, status } = req.body;
-      const userId = req.user.id;
+      const { status } = req.body;
 
       // Vérifier que l'utilisateur a le rôle DG
       if (req.user.role !== 'dg') {
         return res.status(403).json({ error: 'Accès refusé. Seul le Directeur Général peut valider.' });
       }
 
-      // Mettre à jour le statut de la mission
-      await query(
-        'UPDATE missions SET status = ?, validated_by_dg = ?, dg_validated_at = CURRENT_TIMESTAMP WHERE id = ?',
-        [status, userId, id]
-      );
+      req.body.action = status === 'rejected' ? 'reject' : 'approve';
+      req.body.rejection_reason = req.body.rejection_reason || null;
 
-      // Créer une notification
-      await NotificationService.createNotification(
-        req.user.id,
-        id,
-        'mission_validated_dg',
-        'Mission validée par le DG',
-        `La mission a été validée par le Directeur Général et transmise au MSGG.`
-      );
-
-      res.json({ 
-        message: 'Mission validée avec succès',
-        status: status 
-      });
+      return missionController.validateFinal(req, res);
     } catch (error) {
       console.error('Validate DG error:', error);
       res.status(500).json({ error: 'Internal server error' });
@@ -561,34 +480,17 @@ const missionController = {
   rejectMission: async (req, res) => {
     try {
       const { id } = req.params;
-      const { rejected_by, rejection_reason, status } = req.body;
-      const userId = req.user.id;
+      const { rejection_reason } = req.body;
 
       // Vérifier que l'utilisateur a le rôle DG
       if (req.user.role !== 'dg') {
         return res.status(403).json({ error: 'Accès refusé. Seul le Directeur Général peut refuser.' });
       }
 
-      // Mettre à jour le statut de la mission
-      await query(
-        'UPDATE missions SET status = ?, rejection_reason = ?, rejected_by = ?, rejected_at = CURRENT_TIMESTAMP WHERE id = ?',
-        [status, rejection_reason, userId, id]
-      );
+      req.body.action = 'reject';
+      req.body.rejection_reason = rejection_reason;
 
-      // Créer une notification
-      await NotificationService.createNotification(
-        req.user.id,
-        id,
-        'mission_rejected',
-        'Mission refusée',
-        `La mission a été refusée. Motif: ${rejection_reason}`
-      );
-
-      res.json({ 
-        message: 'Mission refusée',
-        status: status,
-        rejection_reason: rejection_reason
-      });
+      return missionController.validateFinal(req, res);
     } catch (error) {
       console.error('Reject mission error:', error);
       res.status(500).json({ error: 'Internal server error' });
@@ -603,15 +505,15 @@ const missionController = {
       console.log('📁 Upload documents - Début');
       console.log('Files:', req.files);
       console.log('User:', req.user);
-      
+
       const { id } = req.params;
       const userId = req.user.id;
 
       // Vérifier que les fichiers ont été uploadés
       if (!req.files || !req.files.mission_report || !req.files.stamped_mission_orders) {
         console.log('❌ Fichiers manquants');
-        return res.status(400).json({ 
-          error: 'Les deux fichiers (rapport de mission et ordres cachetés) sont requis' 
+        return res.status(400).json({
+          error: 'Les deux fichiers (rapport de mission et ordres cachetés) sont requis'
         });
       }
 
@@ -619,22 +521,22 @@ const missionController = {
       const stampedOrdersFile = req.files.stamped_mission_orders[0];
 
       // Vérifier que la mission est validée et peut recevoir des documents
-      const mission = await query('SELECT * FROM missions WHERE id = ?', [id]);
+      const mission = await query('SELECT * FROM missions_unified WHERE id = ?', [id]);
       if (!mission.rows || mission.rows.length === 0) {
         return res.status(404).json({ error: 'Mission non trouvée' });
       }
 
       const missionData = mission.rows[0];
       if (missionData.status !== 'validated') {
-        return res.status(400).json({ 
-          error: 'La mission doit être validée avant de pouvoir uploader des documents' 
+        return res.status(400).json({
+          error: 'La mission doit être validée avant de pouvoir uploader des documents'
         });
       }
 
       // Vérifier si les documents ont déjà été uploadés
       if (missionData.mission_report_url && missionData.stamped_mission_orders_url) {
-        return res.status(400).json({ 
-          error: 'Les documents ont déjà été uploadés pour cette mission' 
+        return res.status(400).json({
+          error: 'Les documents ont déjà été uploadés pour cette mission'
         });
       }
 
@@ -644,13 +546,11 @@ const missionController = {
 
       // Mettre à jour la mission avec les documents
       await query(
-        `UPDATE missions SET 
-         mission_report_url = ?, 
-         stamped_mission_orders_url = ?, 
-         documents_uploaded_by = ?, 
-         documents_uploaded_at = CURRENT_TIMESTAMP,
-         status = 'validated',
-         current_step = 6
+        `UPDATE missions_unified SET
+         mission_report_url = ?,
+         stamped_mission_orders_url = ?,
+         documents_uploaded_by = ?,
+         documents_uploaded_at = CURRENT_TIMESTAMP
          WHERE id = ?`,
         [missionReportUrl, stampedOrdersUrl, userId, id]
       );
@@ -688,89 +588,48 @@ const missionController = {
     }
   },
 
-  // Vérifier et clôturer la mission (Service Moyens Généraux)
-  verifyAndCloseMission: async (req, res) => {
+  closeMission: async (req, res) => {
     try {
       const { id } = req.params;
-      const { action, verification_notes } = req.body;
       const userId = req.user.id;
+      const closureData = req.body || {};
 
-      // Vérifier que la mission est en attente de vérification
-      const mission = await query('SELECT * FROM missions WHERE id = ?', [id]);
-      if (!mission.rows || mission.rows.length === 0) {
-        return res.status(404).json({ error: 'Mission non trouvée' });
-      }
+      const mission = await SimpleUnifiedMissionService.closeMission(id, userId, closureData);
+      const action = (closureData.action || 'approve').toLowerCase();
 
-      const missionData = mission.rows[0];
-      if (missionData.status !== 'completed') {
-        return res.status(400).json({ 
-          error: 'La mission doit être en statut "completed" pour être vérifiée' 
-        });
-      }
-
-      if (action === 'approve') {
-        // Approuver et clôturer la mission
-        await query(
-          `UPDATE missions SET 
-           documents_verified_by = ?, 
-           documents_verified_at = CURRENT_TIMESTAMP,
-           mission_closed_by = ?, 
-           mission_closed_at = CURRENT_TIMESTAMP,
-           status = 'closed',
-           current_step = 7
-           WHERE id = ?`,
-          [userId, userId, id]
-        );
-
-        // Créer une notification pour l'ingénieur
-        await query(
-          'INSERT INTO notifications (user_id, title, message, type, mission_id, created_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)',
-          [
-            missionData.created_by,
-            'Mission clôturée',
-            `La mission ${missionData.mission_reference} a été vérifiée et clôturée avec succès.`,
-            'mission_closed',
-            id
-          ]
-        );
-
+      if (action === 'reject') {
         res.json({
-          message: 'Mission vérifiée et clôturée avec succès.',
-          new_status: 'closed'
+          message: 'Documents rejetés, nouvelle vérification requise',
+          mission
         });
-      } else if (action === 'reject') {
-        // Rejeter les documents et remettre en attente
-        await query(
-          `UPDATE missions SET 
-           documents_verified_by = ?, 
-           documents_verified_at = CURRENT_TIMESTAMP,
-           status = 'validated',
-           current_step = 5
-           WHERE id = ?`,
-          [userId, id]
-        );
-
-        // Créer une notification pour l'ingénieur
-        await query(
-          'INSERT INTO notifications (user_id, title, message, type, mission_id, created_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)',
-          [
-            missionData.created_by,
-            'Documents rejetés',
-            `Les documents de la mission ${missionData.mission_reference} ont été rejetés. Veuillez les corriger et les re-uploader.`,
-            'documents_rejected',
-            id
-          ]
-        );
-
-        res.json({
-          message: 'Documents rejetés. L\'ingénieur doit les corriger et les re-uploader.',
-          new_status: 'validated'
-        });
-      } else {
-        return res.status(400).json({ error: 'Action invalide. Utilisez "approve" ou "reject".' });
+        return;
       }
+
+      await NotificationService.createNotification(
+        mission.created_by,
+        id,
+        'mission_archived',
+        'Mission clôturée',
+        `La mission ${mission.mission_reference} a été clôturée et archivée.`
+      );
+
+      res.json({
+        message: 'Mission clôturée et archivée',
+        mission
+      });
     } catch (error) {
-      console.error('Verify and close mission error:', error);
+      console.error('Close mission error:', error);
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  },
+
+  getMissionHistory: async (req, res) => {
+    try {
+      const { id } = req.params;
+      const timeline = await SimpleUnifiedMissionService.getMissionTimeline(id);
+      res.json(timeline);
+    } catch (error) {
+      console.error('Get mission history error:', error);
       res.status(500).json({ error: 'Internal server error' });
     }
   },
@@ -785,7 +644,7 @@ const missionController = {
       // Récupérer la mission depuis missions_unified
       const SimpleUnifiedMissionService = require('../services/simpleUnifiedMissionService');
       const mission = await SimpleUnifiedMissionService.getMissionById(id);
-      
+
       if (!mission) {
         console.log(`❌ Mission ${id} non trouvée dans missions_unified`);
         return res.status(404).json({ error: 'Mission not found' });
@@ -797,9 +656,9 @@ const missionController = {
       // Générer le PDF
       const PDFGenerationService = require('../services/pdfGenerationService');
       const pdfUrl = await PDFGenerationService.generateMissionOrderPDF(mission, participants);
-      
+
       console.log('✅ PDF généré avec succès:', pdfUrl);
-      
+
       res.json({
         success: true,
         pdfUrl: pdfUrl,
@@ -811,47 +670,5 @@ const missionController = {
     }
   }
 };
-
-// Helper function to process final validation
-async function processFinalValidation(missionId, mission) {
-  try {
-    console.log('🔄 Traitement de la validation finale avec système unifié...');
-    
-    // 1. Générer le PDF de l'ordre de mission
-    const PDFGenerationService = require('../services/pdfGenerationService');
-    const participants = await MissionService.getMissionParticipants(missionId);
-    
-    console.log('📄 Génération du PDF...');
-    const pdfUrl = await PDFGenerationService.generateMissionOrderPDF(mission, participants);
-    
-    // 2. Mettre à jour la mission avec l'URL du PDF dans missions_unified
-    await query('UPDATE missions_unified SET stamped_mission_orders_url = ? WHERE id = ?', [pdfUrl, missionId]);
-    console.log('✅ PDF généré et sauvegardé dans missions_unified:', pdfUrl);
-    
-    // 3. Envoyer l'ordre de mission avec PDF en pièce jointe
-    if (mission && participants.length > 0) {
-      const EmailNotificationService = require('../services/emailNotificationService');
-      const path = require('path');
-      const pdfPath = path.join(__dirname, '..', 'uploads', 'orders', path.basename(pdfUrl));
-      
-      console.log('📧 Envoi de l\'email avec PDF...');
-      await EmailNotificationService.sendMissionOrderWithPDF(mission, participants, pdfPath);
-      console.log('✅ Email envoyé avec succès aux participants');
-    } else {
-      console.log('⚠️ Impossible d\'envoyer l\'email : mission ou participants manquants');
-    }
-    
-    // 4. Notifier tous les participants (notification simple en plus)
-    const NotificationService = require('../services/notificationService');
-    await NotificationService.notifyMissionParticipants(missionId, 'mission_validated', 'Mission validée', 'Votre mission a été validée et les documents sont disponibles.');
-    console.log('✅ Notifications envoyées aux participants');
-    
-    console.log('🎉 Validation finale traitée avec succès !');
-    
-  } catch (error) {
-    console.error('❌ Erreur lors du traitement de la validation finale:', error);
-    throw error;
-  }
-}
 
 module.exports = missionController;
